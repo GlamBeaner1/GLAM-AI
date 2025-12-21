@@ -1,0 +1,334 @@
+name: GLAM-AI Training Pipeline
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'config/**'
+      - 'src/**'
+      - 'scripts/**'
+      - 'requirements.txt'
+      - 'setup.py'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:  # Manual trigger
+    inputs:
+      data_prep_only:
+        description: 'Run only data preparation'
+        required: false
+        default: false
+        type: boolean
+      full_training:
+        description: 'Run full training pipeline'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  PYTHON_VERSION: '3.9'
+  TORCH_CUDA_VERSION: 'cu118'
+  WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
+
+jobs:
+  setup-and-test:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v3
+      with:
+        fetch-depth: 0
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential cmake
+    
+    - name: Cache Python dependencies
+      uses: actions/cache@v3
+      with:
+        path: ~/.cache/pip
+        key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt', 'setup.py') }}
+        restore-keys: |
+          ${{ runner.os }}-pip-
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e .
+        pip install pytest pytest-cov black isort flake8
+    
+    - name: Check code formatting
+      run: |
+        black --check src/ scripts/ || echo "Formatting issues found"
+        isort --check-only src/ scripts/ || echo "Import sorting issues found"
+    
+    - name: Lint with flake8
+      run: |
+        flake8 src/ --count --select=E9,F63,F7,F82 --show-source --statistics
+        flake8 src/ --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+    
+    - name: Run tests
+      run: |
+        python -m pytest tests/ -v --cov=src --cov-report=xml
+    
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./coverage.xml
+        fail_ci_if_error: false
+
+  data-preparation:
+    needs: setup-and-test
+    runs-on: ubuntu-latest
+    if: github.event.inputs.data_prep_only == 'true' || github.event.inputs.full_training == 'true' || github.event_name == 'push'
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v3
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e .
+    
+    - name: Create directory structure
+      run: |
+        mkdir -p glam/data/raw
+        mkdir -p glam/tokenizer/artifacts
+        mkdir -p glam/checkpoints
+        mkdir -p logs
+        mkdir -p artifacts
+    
+    - name: Prepare sample data
+      run: |
+        echo "Creating sample data for testing..."
+        # Create sample text files for tokenizer training
+        mkdir -p glam/data/raw/sample
+        cat > glam/data/raw/sample/text1.txt << 'EOF'
+        This is sample text for training the GLAM-AI tokenizer.
+        The quick brown fox jumps over the lazy dog.
+        Natural language processing is fascinating.
+        Machine learning models require large amounts of data.
+        Transformers have revolutionized NLP.
+        EOF
+        
+        cat > glam/data/raw/sample/text2.txt << 'EOF'
+        Another sample file with different text content.
+        Artificial intelligence is transforming industries.
+        Deep learning enables complex pattern recognition.
+        Language models can generate human-like text.
+        Training requires computational resources.
+        EOF
+    
+    - name: Run data preparation
+      run: |
+        python scripts/prepare_data.py \
+          --config config/train.yaml \
+          --sample 1000 \
+          --log-dir logs/data_prep
+      
+      continue-on-error: false
+    
+    - name: Upload prepared data artifacts
+      if: success()
+      uses: actions/upload-artifact@v3
+      with:
+        name: prepared-data
+        path: |
+          glam/data/train.bin
+          glam/data/valid.bin
+          glam/tokenizer/artifacts/
+        retention-days: 7
+
+  training:
+    needs: data-preparation
+    runs-on: ubuntu-latest
+    if: github.event.inputs.full_training == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    
+    strategy:
+      fail-fast: false
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v3
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install CUDA dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y python3-pip python3-dev
+        python -m pip install --upgrade pip
+    
+    - name: Install PyTorch with CUDA
+      run: |
+        pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/${{ env.TORCH_CUDA_VERSION }}
+    
+    - name: Install other dependencies
+      run: |
+        pip install -e .
+        pip install wandb tensorboard
+        pip install tokenizers datasets tqdm numpy
+    
+    - name: Download prepared data
+      uses: actions/download-artifact@v3
+      with:
+        name: prepared-data
+        path: ./
+    
+    - name: Set up Weights & Biases
+      if: env.WANDB_API_KEY != ''
+      run: |
+        wandb login ${{ secrets.WANDB_API_KEY }}
+    
+    - name: Run training with limited steps
+      run: |
+        python scripts/train.py \
+          --config config/train.yaml \
+          --max-steps 100 \
+          --eval-every 10 \
+          --log-dir logs/training \
+          --checkpoint-dir glam/checkpoints/test-run \
+          --batch-size 1 \
+          --grad-accum-steps 1 \
+          --resume false
+      
+      continue-on-error: false
+    
+    - name: Run generation test
+      if: success()
+      run: |
+        python scripts/generate.py \
+          --checkpoint glam/checkpoints/test-run/checkpoint_100.pt \
+          --prompt "The quick brown fox" \
+          --max-new-tokens 32 \
+          --temperature 0.8
+    
+    - name: Upload training artifacts
+      if: success() || failure()
+      uses: actions/upload-artifact@v3
+      with:
+        name: training-results
+        path: |
+          glam/checkpoints/test-run/
+          logs/training/
+        retention-days: 30
+    
+    - name: Save training logs
+      if: always()
+      uses: actions/upload-artifact@v3
+      with:
+        name: training-logs
+        path: |
+          logs/training/*.log
+          logs/training/*.json
+        retention-days: 30
+
+  model-validation:
+    needs: training
+    runs-on: ubuntu-latest
+    if: always()
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v3
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Download training artifacts
+      uses: actions/download-artifact@v3
+      with:
+        name: training-results
+        path: ./
+    
+    - name: Validate checkpoint
+      run: |
+        python -c "
+        import torch
+        try:
+            checkpoint = torch.load('glam/checkpoints/test-run/checkpoint_100.pt', map_location='cpu')
+            print('Checkpoint structure:')
+            for key in checkpoint.keys():
+                print(f'  {key}: {type(checkpoint[key])}')
+            print('Validation successful!')
+        except Exception as e:
+            print(f'Validation failed: {e}')
+            exit(1)
+        "
+    
+    - name: Generate validation report
+      if: success()
+      run: |
+        echo "# Training Validation Report" > validation_report.md
+        echo "## Summary" >> validation_report.md
+        echo "- ✅ Checkpoint file exists and is valid" >> validation_report.md
+        echo "- ✅ Model parameters loaded successfully" >> validation_report.md
+        echo "- ✅ Training completed without critical errors" >> validation_report.md
+        echo "" >> validation_report.md
+        echo "## Artifacts" >> validation_report.md
+        echo "- Checkpoint saved: glam/checkpoints/test-run/" >> validation_report.md
+        echo "- Logs available: logs/training/" >> validation_report.md
+    
+    - name: Upload validation report
+      uses: actions/upload-artifact@v3
+      with:
+        name: validation-report
+        path: validation_report.md
+        retention-days: 30
+
+  cleanup:
+    runs-on: ubuntu-latest
+    if: always()
+    
+    steps:
+    - name: Clean up workspace
+      run: |
+        echo "Cleaning up workspace..."
+        rm -rf glam/data/train.bin glam/data/valid.bin
+        rm -rf __pycache__ src/__pycache__
+
+  notifications:
+    runs-on: ubuntu-latest
+    needs: [setup-and-test, data-preparation, training, model-validation]
+    if: always()
+    
+    steps:
+    - name: Send success notification
+      if: success()
+      uses: 8398a7/action-slack@v3
+      with:
+        status: ${{ job.status }}
+        channel: '#github-actions'
+        username: 'GLAM-AI Bot'
+        icon_emoji: ':robot_face:'
+      env:
+        SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+    
+    - name: Send failure notification
+      if: failure()
+      uses: 8398a7/action-slack@v3
+      with:
+        status: ${{ job.status }}
+        channel: '#github-actions'
+        username: 'GLAM-AI Bot'
+        icon_emoji: ':x:'
+        text: 'Training failed! Check the logs.'
+      env:
+        SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
