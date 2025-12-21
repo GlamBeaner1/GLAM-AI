@@ -1,0 +1,59 @@
+seed: 1337
+device: cpu
+precision: fp32
+
+paths:
+  raw_text_dir: glam/data/raw_smoke
+  tokenizer_dir: glam/tokenizer/artifacts_smoke
+  train_bin: glam/data/train_smoke.bin
+  valid_bin: glam/data/valid_smoke.bin
+  checkpoints_dir: glam/checkpoints_smoke
+
+tokenizer:
+  kind: bpe
+  vocab_size: 2048
+  min_frequency: 1
+  special_tokens: ["<|pad|>", "<|unk|>", "<|bos|>", "<|eos|>"]
+  limit_alphabet: 256
+  sample_max_files: 0
+
+data:
+  valid_ratio: 0.2
+  min_line_chars: 1
+  dedupe: false
+  normalize_utf8: true
+  context_len: 128
+
+model:
+  n_layers: 2
+  d_model: 128
+  n_heads: 4
+  ffn_size: 512
+  context_len: 128
+  vocab_size: 2048
+  dropout: 0.0
+  rope_theta: 10000.0
+  gradient_checkpointing: false
+
+training:
+  batch_size: 2
+  grad_accum_steps: 1
+  max_steps: 20
+  learning_rate: 5.0e-4
+  weight_decay: 0.0
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  warmup_steps: 2
+  eval_every_steps: 10
+  sample_every_steps: 10
+  save_every_steps: 10
+  log_every_steps: 1
+  resume: false
+
+generation:
+  prompt: "Hello world"
+  max_new_tokens: 32
+  temperature: 0.9
+  top_k: 20
+
+

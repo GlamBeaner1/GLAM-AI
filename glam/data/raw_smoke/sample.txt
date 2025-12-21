@@ -1,0 +1,6 @@
+Hello world.
+This is a tiny dataset for CI smoke tests.
+We train only a few steps, on CPU, to verify the full pipeline works.
+Transformers learn next-token prediction.
+Next-token prediction is a simple objective that scales.
+
